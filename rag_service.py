@@ -26,11 +26,18 @@ if not logger.handlers:
 logger.setLevel(os.getenv("RAG_LOG_LEVEL", "INFO").upper())
 logger.propagate = False
 
+
 # ==========================
 # CONFIG
 # ==========================
 CHROMA_PATH = "chroma_db_v2"
-COLLECTION_NAME = "tmdb_movie_reviews"
+
+# Reviews collection (filtered)
+REVIEWS_COLLECTION_NAME = "tmdb_movie_reviews"
+
+# Descriptions collection (NO filters)
+DESCRIPTIONS_COLLECTION_NAME = "movie_descriptions"
+
 EMBED_MODEL = "text-embedding-004"
 EMBED_DIM = 768
 
@@ -135,23 +142,7 @@ def _build_chroma_filter(meta: Dict[str, Any]) -> Dict[str, Any]:
     return conditions[0] if len(conditions) == 1 else {"$and": conditions}
 
 
-def _remove_date_condition(chroma_filter: Dict[str, Any]) -> Dict[str, Any]:
-    if not chroma_filter:
-        return {}
-
-    if "date_ts" in chroma_filter:
-        return {}
-
-    if "$and" in chroma_filter and isinstance(chroma_filter["$and"], list):
-        kept = [c for c in chroma_filter["$and"] if "date_ts" not in c]
-        if not kept:
-            return {}
-        return kept[0] if len(kept) == 1 else {"$and": kept}
-
-    return chroma_filter
-
-
-def _build_context(docs_and_scores: List[Tuple[Any, float]]) -> str:
+def _build_reviews_context(docs_and_scores: List[Tuple[Any, float]]) -> str:
     parts = []
     for i, (doc, score) in enumerate(docs_and_scores, 1):
         meta = doc.metadata or {}
@@ -159,6 +150,19 @@ def _build_context(docs_and_scores: List[Tuple[Any, float]]) -> str:
             f"Review #{i} | score={score:.4f}\n"
             f"Movie: {meta.get('movie_title')} | Rating: {meta.get('rating')} | "
             f"Date: {meta.get('date_iso')} | date_ts: {meta.get('date_ts')}\n"
+            f"Content: {doc.page_content}\n"
+            f"{'-'*60}"
+        )
+    return "\n\n".join(parts)
+
+
+def _build_descriptions_context(docs_and_scores: List[Tuple[Any, float]]) -> str:
+    parts = []
+    for i, (doc, score) in enumerate(docs_and_scores, 1):
+        meta = doc.metadata or {}
+        parts.append(
+            f"Description #{i} | score={score:.4f}\n"
+            f"Movie: {meta.get('movie_title')}\n"
             f"Content: {doc.page_content}\n"
             f"{'-'*60}"
         )
@@ -176,7 +180,6 @@ class RAGOut(BaseModel):
 # ==========================
 # Prompts
 # ==========================
-# IMPORTANT: braces are escaped with {{ }} so .format() won't crash
 FILTER_PROMPT = """You extract structured filters from movie questions.
 Return ONLY JSON (no markdown) with exactly:
 {{
@@ -198,13 +201,16 @@ User question:
 """
 
 RAG_PROMPT = ChatPromptTemplate.from_template(
-    """Answer using ONLY the reviews below.
+    """Answer using ONLY the information below.
 
 Question:
 {question}
 
+Movie descriptions:
+{descriptions_context}
+
 Reviews:
-{context}
+{reviews_context}
 
 Return ONLY valid JSON:
 {{
@@ -216,28 +222,43 @@ Return ONLY valid JSON:
 
 
 # ==========================
-# Vectorstore (LangChain)
+# Vectorstores (LangChain)
 # ==========================
-_VECTORSTORE: Optional[Chroma] = None
+_VECTORSTORE_REVIEWS: Optional[Chroma] = None
+_VECTORSTORE_DESCRIPTIONS: Optional[Chroma] = None
 
-def _get_vectorstore(gemini: GeminiHelper) -> Chroma:
-    global _VECTORSTORE
-    if _VECTORSTORE is None:
-        _VECTORSTORE = Chroma(
-            collection_name=COLLECTION_NAME,
+
+def _get_reviews_vectorstore(gemini: GeminiHelper) -> Chroma:
+    global _VECTORSTORE_REVIEWS
+    if _VECTORSTORE_REVIEWS is None:
+        _VECTORSTORE_REVIEWS = Chroma(
+            collection_name=REVIEWS_COLLECTION_NAME,
             persist_directory=CHROMA_PATH,
             embedding_function=GeminiEmbeddings(gemini),
         )
-    return _VECTORSTORE
+    return _VECTORSTORE_REVIEWS
+
+
+def _get_descriptions_vectorstore(gemini: GeminiHelper) -> Chroma:
+    global _VECTORSTORE_DESCRIPTIONS
+    if _VECTORSTORE_DESCRIPTIONS is None:
+        _VECTORSTORE_DESCRIPTIONS = Chroma(
+            collection_name=DESCRIPTIONS_COLLECTION_NAME,
+            persist_directory=CHROMA_PATH,
+            embedding_function=GeminiEmbeddings(gemini),
+        )
+    return _VECTORSTORE_DESCRIPTIONS
 
 
 # ==========================
-# Build the LangChain pipeline (NO validation)
+# Build the LangChain pipeline (NO date-filter fallback)
 # ==========================
-def build_chain(gemini: GeminiHelper, k: int = 5):
+def build_chain(gemini: GeminiHelper, k_reviews: int = 5, k_desc: int = 5):
     llm = GeminiLLM(gemini=gemini)
     parser = JsonOutputParser(pydantic_object=RAGOut)
-    vectorstore = _get_vectorstore(gemini)
+
+    reviews_store = _get_reviews_vectorstore(gemini)
+    desc_store = _get_descriptions_vectorstore(gemini)
 
     def extract_filters_step(inp: Dict[str, Any]) -> Dict[str, Any]:
         q = inp["question"]
@@ -254,22 +275,24 @@ def build_chain(gemini: GeminiHelper, k: int = 5):
     def retrieve_step(inp: Dict[str, Any]) -> Dict[str, Any]:
         q = inp["question"]
         filters = inp["filters"]
+
+        # ---- Reviews retrieval (filtered; NO fallback) ----
         chroma_filter = _build_chroma_filter(filters)
 
-        docs_and_scores = vectorstore.similarity_search_with_relevance_scores(
-            q, k=k, filter=chroma_filter or None
+        reviews_docs_and_scores = reviews_store.similarity_search_with_relevance_scores(
+            q, k=k_reviews, filter=chroma_filter or None
         )
 
         logger.info("QUERY=%r", q)
         logger.info("FILTERS=%s", filters)
-        logger.info("USED_CHROMA_FILTER=%s", chroma_filter)
-        logger.info("RETRIEVED=%d", len(docs_and_scores))
+        logger.info("USED_REVIEWS_FILTER=%s", chroma_filter)
+        logger.info("REVIEWS_RETRIEVED=%d", len(reviews_docs_and_scores))
 
-        for i, (doc, score) in enumerate(docs_and_scores, 1):
+        for i, (doc, score) in enumerate(reviews_docs_and_scores, 1):
             meta = doc.metadata or {}
             snippet = (doc.page_content or "").replace("\n", " ")[:160]
             logger.info(
-                "  #%d score=%.4f title=%r rating=%s date_ts=%s date_iso=%s snippet=%r",
+                "  [reviews] #%d score=%.4f title=%r rating=%s date_ts=%s date_iso=%s snippet=%r",
                 i,
                 float(score),
                 meta.get("movie_title"),
@@ -279,61 +302,58 @@ def build_chain(gemini: GeminiHelper, k: int = 5):
                 snippet,
             )
 
-        # fallback: remove date filter if it killed retrieval
-        if not docs_and_scores and chroma_filter:
-            cf2 = _remove_date_condition(chroma_filter)
-            if cf2 != chroma_filter:
-                logger.warning("0 results with date filter -> retry without date_ts condition")
-                docs_and_scores = vectorstore.similarity_search_with_relevance_scores(
-                    q, k=k, filter=cf2 or None
-                )
-                chroma_filter = cf2
+        # ---- Descriptions retrieval (NO filters) ----
+        desc_docs_and_scores = desc_store.similarity_search_with_relevance_scores(
+            q, k=k_desc, filter=None
+        )
 
-                logger.info("RETRIEVED_AFTER_FALLBACK=%d", len(docs_and_scores))
-                for i, (doc, score) in enumerate(docs_and_scores, 1):
-                    meta = doc.metadata or {}
-                    snippet = (doc.page_content or "").replace("\n", " ")[:160]
-                    logger.info(
-                        "  [fallback] #%d score=%.4f title=%r rating=%s date_ts=%s date_iso=%s snippet=%r",
-                        i,
-                        float(score),
-                        meta.get("movie_title"),
-                        meta.get("rating"),
-                        meta.get("date_ts"),
-                        meta.get("date_iso"),
-                        snippet,
-                    )
+        logger.info("DESCRIPTIONS_RETRIEVED=%d", len(desc_docs_and_scores))
+        for i, (doc, score) in enumerate(desc_docs_and_scores, 1):
+            meta = doc.metadata or {}
+            snippet = (doc.page_content or "").replace("\n", " ")[:160]
+            logger.info(
+                "  [descriptions] #%d score=%.4f title=%r snippet=%r",
+                i,
+                float(score),
+                meta.get("movie_title"),
+                snippet,
+            )
 
         return {
             "question": q,
             "filters": filters,
             "used_filter": chroma_filter,
-            "docs_and_scores": docs_and_scores,
+            "reviews_docs_and_scores": reviews_docs_and_scores,
+            "desc_docs_and_scores": desc_docs_and_scores,
         }
 
     def prepare_prompt_vars(inp: Dict[str, Any]) -> Dict[str, Any]:
-        docs_and_scores = inp["docs_and_scores"]
-        if not docs_and_scores:
-            inp["context"] = ""
-            return inp
+        reviews_ds = inp["reviews_docs_and_scores"]
+        desc_ds = inp["desc_docs_and_scores"]
 
-        inp["context"] = _build_context(docs_and_scores)
+        inp["reviews_context"] = _build_reviews_context(reviews_ds) if reviews_ds else ""
+        inp["descriptions_context"] = _build_descriptions_context(desc_ds) if desc_ds else ""
         return inp
 
     def llm_step(inp: Dict[str, Any]) -> Dict[str, Any]:
-        # if nothing retrieved, return a consistent object (no LLM call)
-        if not inp["docs_and_scores"]:
+        reviews_ds = inp["reviews_docs_and_scores"]
+        desc_ds = inp["desc_docs_and_scores"]
+
+        # If nothing retrieved from both, return without LLM call
+        if not reviews_ds and not desc_ds:
             return {
-                "answer": "No relevant reviews found in the database for this query/filters.",
+                "answer": "No relevant reviews or movie descriptions found in the database for this query/filters.",
                 "movies_referenced": [],
                 "filters": inp["filters"],
                 "used_filter": inp["used_filter"],
-                "retrieved": 0,
+                "retrieved_reviews": 0,
+                "retrieved_descriptions": 0,
             }
 
         msg = RAG_PROMPT.format_messages(
             question=inp["question"],
-            context=inp["context"],
+            descriptions_context=inp["descriptions_context"],
+            reviews_context=inp["reviews_context"],
         )
         prompt_text = "\n".join([m.content for m in msg])
 
@@ -341,7 +361,7 @@ def build_chain(gemini: GeminiHelper, k: int = 5):
 
         # parser may raise if model returns garbage -> fallback to best-effort JSON extraction
         try:
-            out = parser.parse(raw)  # usually returns dict in many LC versions
+            out = parser.parse(raw)
         except Exception:
             out = _extract_json(raw) or {"answer": raw, "movies_referenced": []}
 
@@ -361,24 +381,35 @@ def build_chain(gemini: GeminiHelper, k: int = 5):
             "movies_referenced": movies,
             "filters": inp["filters"],
             "used_filter": inp["used_filter"],
-            "retrieved": len(inp["docs_and_scores"]),
+            "retrieved_reviews": len(reviews_ds),
+            "retrieved_descriptions": len(desc_ds),
         }
 
-    extract_r = RunnableLambda(extract_filters_step)
-    retrieve_r = RunnableLambda(retrieve_step)
-    prep_r = RunnableLambda(prepare_prompt_vars)
-    llm_r = RunnableLambda(llm_step)
-
-    return extract_r | retrieve_r | prep_r | llm_r
+    return (
+        RunnableLambda(extract_filters_step)
+        | RunnableLambda(retrieve_step)
+        | RunnableLambda(prepare_prompt_vars)
+        | RunnableLambda(llm_step)
+    )
 
 
 # ==========================
 # Public function
 # ==========================
 _CHAIN = None
+_CHAIN_CFG: Optional[Tuple[int, int]] = None  # (k_reviews, k_desc)
 
-def answer_question(gemini: GeminiHelper, question: str, k: int = 5) -> Dict[str, Any]:
-    global _CHAIN
-    if _CHAIN is None:
-        _CHAIN = build_chain(gemini, k=k)
+
+def answer_question(gemini: GeminiHelper, question: str, k: int = 5, k_desc: int = 5) -> Dict[str, Any]:
+    """
+    k      -> number of review docs
+    k_desc -> number of description docs
+    """
+    global _CHAIN, _CHAIN_CFG
+
+    cfg = (int(k), int(k_desc))
+    if _CHAIN is None or _CHAIN_CFG != cfg:
+        _CHAIN = build_chain(gemini, k_reviews=cfg[0], k_desc=cfg[1])
+        _CHAIN_CFG = cfg
+
     return _CHAIN.invoke({"question": question})
